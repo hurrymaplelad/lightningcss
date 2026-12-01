@@ -2417,33 +2417,69 @@ mod tests {
     );
   }
 
-  /// Reads files from an in-memory map, but blocks reading `/z.css` until `/p.css`
-  /// has been read, so that `/p.css` is reached through `/w.css` first.
+  /// Reads files from an in-memory map, but makes some reads and resolves wait for others,
+  /// to force the order in which the bundler's parallel loads reach each file.
   struct RacingProvider {
     map: HashMap<PathBuf, String>,
-    p_read: (std::sync::Mutex<bool>, std::sync::Condvar),
+    /// Maps an event (e.g. `read /z.css` or `resolve b.css`) to the event it waits for.
+    waits: HashMap<&'static str, &'static str>,
+    seen: (std::sync::Mutex<HashSet<String>>, std::sync::Condvar),
+  }
+
+  impl RacingProvider {
+    fn new(map: HashMap<PathBuf, String>, waits: HashMap<&'static str, &'static str>) -> Self {
+      RacingProvider {
+        map,
+        waits,
+        seen: Default::default(),
+      }
+    }
+
+    fn event(&self, event: String) {
+      let (lock, cvar) = &self.seen;
+      let mut seen = lock.lock().unwrap();
+      if let Some(before) = self.waits.get(event.as_str()) {
+        seen = cvar
+          .wait_timeout_while(seen, std::time::Duration::from_secs(5), |seen| !seen.contains(*before))
+          .unwrap()
+          .0;
+      }
+      seen.insert(event);
+      cvar.notify_all();
+    }
   }
 
   impl SourceProvider for RacingProvider {
     type Error = std::io::Error;
 
     fn read<'a>(&'a self, file: &Path) -> Result<&'a str, Self::Error> {
-      let (lock, cvar) = &self.p_read;
-      if file == Path::new("/p.css") {
-        *lock.lock().unwrap() = true;
-        cvar.notify_all();
-      } else if file == Path::new("/z.css") {
-        let guard = lock.lock().unwrap();
-        let _ = cvar
-          .wait_timeout_while(guard, std::time::Duration::from_secs(5), |p_read| !*p_read)
-          .unwrap();
-      }
+      self.event(format!("read {}", file.display()));
       Ok(self.map.get(file).unwrap())
     }
 
     fn resolve(&self, specifier: &str, originating_file: &Path) -> Result<ResolveResult, Self::Error> {
-      Ok(originating_file.with_file_name(specifier).into())
+      self.event(format!("resolve {}", specifier));
+      Ok(originating_file.with_file_name(specifier.trim_start_matches("./")).into())
     }
+  }
+
+  fn bundle_with_map<P: SourceProvider>(fs: &P, entry: &str, threads: usize) -> (String, String) {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+    pool.install(|| {
+      let mut sm = parcel_sourcemap::SourceMap::new("/");
+      let stylesheet = {
+        let mut bundler = Bundler::new(fs, Some(&mut sm), ParserOptions::default());
+        bundler.bundle(Path::new(entry)).unwrap()
+      };
+      let code = stylesheet
+        .to_css(PrinterOptions {
+          source_map: Some(&mut sm),
+          ..PrinterOptions::default()
+        })
+        .unwrap()
+        .code;
+      (code, sm.to_json(None).unwrap())
+    })
   }
 
   #[test]
@@ -2473,32 +2509,13 @@ mod tests {
       "#
     };
 
-    fn bundle_with_map<P: SourceProvider>(fs: &P) -> (String, String) {
-      let mut sm = parcel_sourcemap::SourceMap::new("/");
-      let stylesheet = {
-        let mut bundler = Bundler::new(fs, Some(&mut sm), ParserOptions::default());
-        bundler.bundle(Path::new("/a.css")).unwrap()
-      };
-      let code = stylesheet
-        .to_css(PrinterOptions {
-          source_map: Some(&mut sm),
-          ..PrinterOptions::default()
-        })
-        .unwrap()
-        .code;
-      (code, sm.to_json(None).unwrap())
-    }
-
-    let sequential = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-    let expected = sequential.install(|| bundle_with_map(&TestProvider { map: files.clone() }));
-
-    let parallel = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
-    let res = parallel.install(|| {
-      bundle_with_map(&RacingProvider {
-        map: files.clone(),
-        p_read: Default::default(),
-      })
-    });
+    // Make p.css get read through w.css first.
+    let expected = bundle_with_map(&TestProvider { map: files.clone() }, "/a.css", 1);
+    let res = bundle_with_map(
+      &RacingProvider::new(files, HashMap::from([("read /z.css", "read /p.css")])),
+      "/a.css",
+      4,
+    );
 
     assert_eq!(res, expected);
     assert_eq!(
@@ -2523,6 +2540,61 @@ mod tests {
 
       .a {
         color: #000;
+      }
+    "#}
+    );
+  }
+
+  #[test]
+  fn test_deterministic_condition_order() {
+    // A file imported more than once with different conditions gets the conditions
+    // combined in import order, regardless of which import is loaded first.
+    // https://github.com/parcel-bundler/lightningcss/issues/137
+    let files = fs! {
+      "/a.css": r#"
+        @import "b.css" print;
+        @import "./b.css" screen;
+        @import "c.css" supports(display: grid);
+        @import "./c.css" supports(display: flex);
+        .a { color: red }
+      "#,
+      "/b.css": r#"
+        .b { color: green }
+      "#,
+      "/c.css": r#"
+        .c { color: blue }
+      "#
+    };
+
+    // Make the second import of each file reach it first.
+    let expected = bundle_with_map(&RacingProvider::new(files.clone(), HashMap::new()), "/a.css", 1);
+    let res = bundle_with_map(
+      &RacingProvider::new(
+        files,
+        HashMap::from([("resolve b.css", "read /b.css"), ("resolve c.css", "read /c.css")]),
+      ),
+      "/a.css",
+      4,
+    );
+
+    assert_eq!(res, expected);
+    assert_eq!(
+      res.0,
+      indoc! { r#"
+      @media print, screen {
+        .b {
+          color: green;
+        }
+      }
+
+      @supports (display: grid) or (display: flex) {
+        .c {
+          color: #00f;
+        }
+      }
+
+      .a {
+        color: red;
       }
     "#}
     );
