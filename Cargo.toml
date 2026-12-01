@@ -119,6 +119,10 @@ required-features = ["visitor"]
 name = "serialize"
 required-features = ["serde"]
 
+[[example]]
+name = "bundle_determinism"
+required-features = ["bundler"]
+
 [[bench]]
 name = "transform"
 harness = false
