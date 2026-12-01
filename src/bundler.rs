@@ -55,7 +55,7 @@ use dashmap::DashMap;
 use parcel_sourcemap::SourceMap;
 use rayon::prelude::*;
 use std::{
-  collections::HashSet,
+  collections::{HashMap, HashSet},
   fs,
   path::{Path, PathBuf},
   sync::Mutex,
@@ -70,6 +70,7 @@ pub struct Bundler<'a, 's, P, T: AtRuleParser<'a>> {
   stylesheets: Mutex<Vec<BundleStyleSheet<'a, T::AtRule>>>,
   options: ParserOptions<'a>,
   at_rule_parser: Mutex<AtRuleParserValue<'s, T>>,
+  fixed_source_indexes: Option<HashMap<PathBuf, u32>>,
 }
 
 enum AtRuleParserValue<'a, T> {
@@ -79,14 +80,36 @@ enum AtRuleParserValue<'a, T> {
 
 struct BundleStyleSheet<'i, T> {
   stylesheet: Option<StyleSheet<'i, T>>,
+  code: &'i str,
   dependencies: Vec<Dependency>,
-  css_modules_deps: Vec<u32>,
+  css_modules_deps: Vec<(u32, Location)>,
   parent_source_index: u32,
   parent_dep_index: u32,
   layer: Option<Option<LayerName<'i>>>,
   supports: Option<SupportsCondition<'i>>,
   media: MediaList<'i>,
   loc: Location,
+}
+
+impl<'i, T> BundleStyleSheet<'i, T> {
+  fn new() -> Self {
+    BundleStyleSheet {
+      stylesheet: None,
+      code: "",
+      dependencies: Vec::new(),
+      css_modules_deps: Vec::new(),
+      parent_source_index: 0,
+      parent_dep_index: 0,
+      layer: None,
+      supports: None,
+      media: MediaList::new(),
+      loc: Location {
+        source_index: 0,
+        line: 0,
+        column: 0,
+      },
+    }
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -251,6 +274,7 @@ impl<'a, 's, P: SourceProvider> Bundler<'a, 's, P, DefaultAtRuleParser> {
       stylesheets: Mutex::new(Vec::new()),
       options,
       at_rule_parser: Mutex::new(AtRuleParserValue::Owned(DefaultAtRuleParser)),
+      fixed_source_indexes: None,
     }
   }
 }
@@ -275,6 +299,7 @@ where
       stylesheets: Mutex::new(Vec::new()),
       options,
       at_rule_parser: Mutex::new(AtRuleParserValue::Borrowed(at_rule_parser)),
+      fixed_source_indexes: None,
     }
   }
 
@@ -283,26 +308,57 @@ where
     &mut self,
     entry: &'e Path,
   ) -> Result<StyleSheet<'a, T::AtRule>, Error<BundleErrorKind<'a, P::Error>>> {
-    // Phase 1: load and parse all files. This is done in parallel.
-    self.load_file(
-      &entry,
-      ImportRule {
-        url: "".into(),
-        layer: None,
-        supports: None,
-        media: MediaList::new(),
-        loc: Location {
-          source_index: 0,
-          line: 0,
-          column: 0,
-        },
-      },
-    )?;
+    let entry_loc = Location {
+      source_index: 0,
+      line: 0,
+      column: 0,
+    };
 
-    // Phase 2: determine the order that the files should be concatenated.
+    let warnings_len = self.options.warnings.as_ref().map(|w| w.read().unwrap().len());
+
+    // Phase 1: load and parse all files. This is done in parallel, so files are
+    // numbered in the order they happen to be reached, which can vary between runs.
+    self.load_file(&entry, entry_loc)?;
+
+    // Phase 2: number files in import order (depth first), as a sequential load would.
+    // Source indexes are recorded in every parsed location, so if the parallel load
+    // numbered any file differently, load again (still in parallel) with fixed indexes.
+    let order = self.import_order();
+    if order.iter().enumerate().any(|(i, source_index)| *source_index as usize != i) {
+      let paths = self.paths();
+      self.fixed_source_indexes = Some(
+        order
+          .iter()
+          .enumerate()
+          .map(|(i, source_index)| (paths[*source_index as usize].clone(), i as u32))
+          .collect(),
+      );
+      self.source_indexes.clear();
+      if let (Some(warnings), Some(len)) = (&self.options.warnings, warnings_len) {
+        warnings.write().unwrap().truncate(len);
+      }
+      *self.stylesheets.get_mut().unwrap() = order.iter().map(|_| BundleStyleSheet::new()).collect();
+      let res = self.load_file(&entry, entry_loc);
+      self.fixed_source_indexes = None;
+      res?;
+    }
+
+    // Add sources to the source map in source index order.
+    self.add_sources();
+
+    // Phase 3: resolve the @layer, @media, and @supports conditions of each file in import order.
+    self.link(ImportRule {
+      url: "".into(),
+      layer: None,
+      supports: None,
+      media: MediaList::new(),
+      loc: entry_loc,
+    })?;
+
+    // Phase 4: determine the order that the files should be concatenated.
     self.order();
 
-    // Phase 3: concatenate.
+    // Phase 5: concatenate.
     let mut rules: Vec<CssRule<'a, T::AtRule>> = Vec::new();
     self.inline(&mut rules)?;
 
@@ -358,72 +414,23 @@ where
     entry.key().to_str().unwrap().into()
   }
 
-  fn load_file(&self, file: &Path, rule: ImportRule<'a>) -> Result<u32, Error<BundleErrorKind<'a, P::Error>>> {
+  fn load_file(&self, file: &Path, loc: Location) -> Result<u32, Error<BundleErrorKind<'a, P::Error>>> {
     // Check if we already loaded this file.
     let mut stylesheets = self.stylesheets.lock().unwrap();
     let source_index = match self.source_indexes.get(file) {
-      Some(source_index) => {
-        // If we already loaded this file, combine the media queries and supports conditions
-        // from this import rule with the existing ones using a logical or operator.
-        let entry = &mut stylesheets[*source_index as usize];
-
-        // We cannot combine a media query and a supports query from different @import rules.
-        // e.g. @import "a.css" print; @import "a.css" supports(color: red);
-        // This would require duplicating the actual rules in the file.
-        if (!rule.media.media_queries.is_empty() && !entry.supports.is_none())
-          || (!entry.media.media_queries.is_empty() && !rule.supports.is_none())
-        {
-          return Err(Error {
-            kind: BundleErrorKind::UnsupportedImportCondition,
-            loc: Some(ErrorLocation::new(rule.loc, self.find_filename(rule.loc.source_index))),
-          });
-        }
-
-        if rule.media.media_queries.is_empty() {
-          entry.media.media_queries.clear();
-        } else if !entry.media.media_queries.is_empty() {
-          entry.media.or(&rule.media);
-        }
-
-        if let Some(supports) = rule.supports {
-          if let Some(existing_supports) = &mut entry.supports {
-            existing_supports.or(&supports)
-          }
-        } else {
-          entry.supports = None;
-        }
-
-        if let Some(layer) = &rule.layer {
-          if let Some(existing_layer) = &entry.layer {
-            // We can't OR layer names without duplicating all of the nested rules, so error for now.
-            if layer != existing_layer || (layer.is_none() && existing_layer.is_none()) {
-              return Err(Error {
-                kind: BundleErrorKind::UnsupportedLayerCombination,
-                loc: Some(ErrorLocation::new(rule.loc, self.find_filename(rule.loc.source_index))),
-              });
-            }
-          } else {
-            entry.layer = rule.layer;
-          }
-        }
-
-        return Ok(*source_index);
-      }
+      Some(source_index) => return Ok(*source_index),
       None => {
-        let source_index = stylesheets.len() as u32;
+        let source_index = self
+          .fixed_source_indexes
+          .as_ref()
+          .and_then(|indexes| indexes.get(file).copied())
+          .unwrap_or(stylesheets.len() as u32);
         self.source_indexes.insert(file.to_owned(), source_index);
-
-        stylesheets.push(BundleStyleSheet {
-          stylesheet: None,
-          layer: rule.layer.clone(),
-          media: rule.media.clone(),
-          supports: rule.supports.clone(),
-          loc: rule.loc.clone(),
-          dependencies: Vec::new(),
-          css_modules_deps: Vec::new(),
-          parent_source_index: 0,
-          parent_dep_index: 0,
-        });
+        if (source_index as usize) < stylesheets.len() {
+          stylesheets[source_index as usize] = BundleStyleSheet::new();
+        } else {
+          stylesheets.push(BundleStyleSheet::new());
+        }
 
         source_index
       }
@@ -433,10 +440,10 @@ where
 
     let code = self.fs.read(file).map_err(|e| Error {
       kind: BundleErrorKind::ResolverError(e),
-      loc: if rule.loc.column == 0 {
+      loc: if loc.column == 0 {
         None
       } else {
-        Some(ErrorLocation::new(rule.loc, self.find_filename(rule.loc.source_index)))
+        Some(ErrorLocation::new(loc, self.find_filename(loc.source_index)))
       },
     })?;
 
@@ -459,86 +466,16 @@ where
       StyleSheet::<T::AtRule>::parse_with(code, opts, at_rule_parser)?
     };
 
-    if let Some(source_map) = &self.source_map {
-      // Only add source if we don't have an input source map.
-      // If we do, this will be handled by the printer when remapping locations.
-      let sm = stylesheet.source_map_url(0);
-      if sm.is_none() || !sm.unwrap().starts_with("data") {
-        let mut source_map = source_map.lock().unwrap();
-        let source_index = source_map.add_source(filename);
-        let _ = source_map.set_source_content(source_index as usize, code);
-      }
-    }
-
     // Collect and load dependencies for this stylesheet in parallel.
     let dependencies: Result<Vec<Dependency>, _> = stylesheet
       .rules
       .0
       .par_iter_mut()
       .filter_map(|r| {
-        // Prepend parent layer name to @layer statements.
-        if let CssRule::LayerStatement(layer) = r {
-          if let Some(Some(parent_layer)) = &rule.layer {
-            for name in &mut layer.names {
-              name.0.insert_many(0, parent_layer.0.iter().cloned())
-            }
-          }
-        }
-
         if let CssRule::Import(import) = r {
           let specifier = &import.url;
-
-          // Combine media queries and supports conditions from parent
-          // stylesheet with @import rule using a logical and operator.
-          let mut media = rule.media.clone();
-          let result = media.and(&import.media).map_err(|_| Error {
-            kind: BundleErrorKind::UnsupportedMediaBooleanLogic,
-            loc: Some(ErrorLocation::new(
-              import.loc,
-              self.find_filename(import.loc.source_index),
-            )),
-          });
-
-          if let Err(e) = result {
-            return Some(Err(e));
-          }
-
-          let layer = if (rule.layer == Some(None) && import.layer.is_some())
-            || (import.layer == Some(None) && rule.layer.is_some())
-          {
-            // Cannot combine anonymous layers
-            return Some(Err(Error {
-              kind: BundleErrorKind::UnsupportedLayerCombination,
-              loc: Some(ErrorLocation::new(
-                import.loc,
-                self.find_filename(import.loc.source_index),
-              )),
-            }));
-          } else if let Some(Some(a)) = &rule.layer {
-            if let Some(Some(b)) = &import.layer {
-              let mut name = a.clone();
-              name.0.extend(b.0.iter().cloned());
-              Some(Some(name))
-            } else {
-              Some(Some(a.clone()))
-            }
-          } else {
-            import.layer.clone()
-          };
-
           let result = match self.fs.resolve(&specifier, file) {
-            Ok(ResolveResult::File(path)) => self
-              .load_file(
-                &path,
-                ImportRule {
-                  layer,
-                  media,
-                  supports: combine_supports(rule.supports.clone(), &import.supports),
-                  url: "".into(),
-                  loc: import.loc,
-                },
-              )
-              .map(Dependency::File),
+            Ok(ResolveResult::File(path)) => self.load_file(&path, import.loc).map(Dependency::File),
             Ok(ResolveResult::External(url)) => Ok(Dependency::External(url)),
             Err(err) => Err(Error {
               kind: BundleErrorKind::ResolverError(err),
@@ -557,7 +494,7 @@ where
       .collect();
 
     // Collect CSS modules dependencies from the `composes` property.
-    let css_modules_deps: Result<Vec<u32>, _> = if self.options.css_modules.is_some() {
+    let css_modules_deps: Result<Vec<(u32, Location)>, _> = if self.options.css_modules.is_some() {
       stylesheet
         .rules
         .0
@@ -572,7 +509,7 @@ where
                 .chain(style.declarations.important_declarations.par_iter_mut())
                 .filter_map(|d| match d {
                   Property::Composes(composes) => self
-                    .add_css_module_dep(file, &rule, style.loc, composes.loc, &mut composes.from)
+                    .add_css_module_dep(file, style.loc, composes.loc, &mut composes.from)
                     .map(|result| rayon::iter::Either::Left(rayon::iter::once(result))),
 
                   // Handle variable references if the dashed_idents option is present.
@@ -583,7 +520,6 @@ where
                     Some(rayon::iter::Either::Right(visit_vars(value).filter_map(|name| {
                       self.add_css_module_dep(
                         file,
-                        &rule,
                         style.loc,
                         // TODO: store loc in variable reference?
                         crate::dependencies::Location {
@@ -610,6 +546,7 @@ where
 
     let entry = &mut self.stylesheets.lock().unwrap()[source_index as usize];
     entry.stylesheet = Some(stylesheet);
+    entry.code = code;
     entry.dependencies = dependencies?;
     entry.css_modules_deps = css_modules_deps?;
 
@@ -619,34 +556,25 @@ where
   fn add_css_module_dep(
     &self,
     file: &Path,
-    rule: &ImportRule<'a>,
     style_loc: Location,
     loc: crate::dependencies::Location,
     specifier: &mut Option<Specifier>,
-  ) -> Option<Result<u32, Error<BundleErrorKind<'a, P::Error>>>> {
+  ) -> Option<Result<(u32, Location), Error<BundleErrorKind<'a, P::Error>>>> {
     if let Some(Specifier::File(f)) = specifier {
       let result = match self.fs.resolve(&f, file) {
         Ok(ResolveResult::File(path)) => {
-          let res = self.load_file(
-            &path,
-            ImportRule {
-              layer: rule.layer.clone(),
-              media: rule.media.clone(),
-              supports: rule.supports.clone(),
-              url: "".into(),
-              loc: Location {
-                source_index: style_loc.source_index,
-                line: loc.line,
-                column: loc.column,
-              },
-            },
-          );
+          let loc = Location {
+            source_index: style_loc.source_index,
+            line: loc.line,
+            column: loc.column,
+          };
+          let res = self.load_file(&path, loc);
 
           if let Ok(source_index) = res {
             *specifier = Some(Specifier::SourceIndex(source_index));
           }
 
-          res
+          res.map(|source_index| (source_index, loc))
         }
         Ok(ResolveResult::External(_)) => Err(Error {
           kind: BundleErrorKind::ReferencedExternalModuleWithCssModuleFrom,
@@ -669,6 +597,226 @@ where
     }
   }
 
+  /// Returns the files in the order a sequential load would number them: depth first,
+  /// following `@import` rules and then CSS module dependencies in source order.
+  fn import_order(&mut self) -> Vec<u32> {
+    let stylesheets = self.stylesheets.get_mut().unwrap();
+    let mut order = Vec::with_capacity(stylesheets.len());
+    process(stylesheets, 0, &mut vec![false; stylesheets.len()], &mut order);
+    return order;
+
+    fn process<'i, T>(
+      stylesheets: &Vec<BundleStyleSheet<'i, T>>,
+      source_index: u32,
+      visited: &mut Vec<bool>,
+      order: &mut Vec<u32>,
+    ) {
+      if visited[source_index as usize] {
+        return;
+      }
+
+      visited[source_index as usize] = true;
+      order.push(source_index);
+
+      let stylesheet = &stylesheets[source_index as usize];
+      for dep in &stylesheet.dependencies {
+        if let Dependency::File(dep_source_index) = dep {
+          process(stylesheets, *dep_source_index, visited, order);
+        }
+      }
+
+      for (dep_source_index, _) in &stylesheet.css_modules_deps {
+        process(stylesheets, *dep_source_index, visited, order);
+      }
+    }
+  }
+
+  /// Returns the path of each file, indexed by source index.
+  fn paths(&self) -> Vec<PathBuf> {
+    let mut paths = vec![PathBuf::new(); self.source_indexes.len()];
+    for entry in self.source_indexes.iter() {
+      paths[*entry.value() as usize] = entry.key().clone();
+    }
+    paths
+  }
+
+  fn add_sources(&mut self) {
+    let paths = self.paths();
+    let Some(source_map) = &mut self.source_map else {
+      return;
+    };
+    let source_map = source_map.get_mut().unwrap();
+    for (stylesheet, path) in self.stylesheets.get_mut().unwrap().iter().zip(paths) {
+      // Only add source if we don't have an input source map.
+      // If we do, this will be handled by the printer when remapping locations.
+      let sm = stylesheet.stylesheet.as_ref().unwrap().source_map_url(0);
+      if sm.is_none() || !sm.unwrap().starts_with("data") {
+        let source_index = source_map.add_source(path.to_str().unwrap());
+        let _ = source_map.set_source_content(source_index as usize, stylesheet.code);
+      }
+    }
+  }
+
+  /// Visits files in import order (depth first) and combines the conditions of each
+  /// `@import` rule with those of the importing file. The first import of a file in
+  /// this order anchors its wrapper rules; later imports are combined with it.
+  fn link(&mut self, rule: ImportRule<'a>) -> Result<(), Error<BundleErrorKind<'a, P::Error>>> {
+    let source_indexes = &self.source_indexes;
+    let find_filename = |source_index: u32| -> String {
+      let entry = source_indexes.iter().find(|x| *x.value() == source_index).unwrap();
+      entry.key().to_str().unwrap().into()
+    };
+    let stylesheets = self.stylesheets.get_mut().unwrap();
+    let mut visited = vec![false; stylesheets.len()];
+    return process(stylesheets, 0, rule, &mut visited, &find_filename);
+
+    fn process<'a, T, E: std::error::Error>(
+      stylesheets: &mut Vec<BundleStyleSheet<'a, T>>,
+      source_index: u32,
+      rule: ImportRule<'a>,
+      visited: &mut Vec<bool>,
+      find_filename: &dyn Fn(u32) -> String,
+    ) -> Result<(), Error<BundleErrorKind<'a, E>>> {
+      let entry = &mut stylesheets[source_index as usize];
+      if visited[source_index as usize] {
+        // If we already visited this file, combine the media queries and supports conditions
+        // from this import rule with the existing ones using a logical or operator.
+
+        // We cannot combine a media query and a supports query from different @import rules.
+        // e.g. @import "a.css" print; @import "a.css" supports(color: red);
+        // This would require duplicating the actual rules in the file.
+        if (!rule.media.media_queries.is_empty() && !entry.supports.is_none())
+          || (!entry.media.media_queries.is_empty() && !rule.supports.is_none())
+        {
+          return Err(Error {
+            kind: BundleErrorKind::UnsupportedImportCondition,
+            loc: Some(ErrorLocation::new(rule.loc, find_filename(rule.loc.source_index))),
+          });
+        }
+
+        if rule.media.media_queries.is_empty() {
+          entry.media.media_queries.clear();
+        } else if !entry.media.media_queries.is_empty() {
+          entry.media.or(&rule.media);
+        }
+
+        if let Some(supports) = rule.supports {
+          if let Some(existing_supports) = &mut entry.supports {
+            existing_supports.or(&supports)
+          }
+        } else {
+          entry.supports = None;
+        }
+
+        if let Some(layer) = &rule.layer {
+          if let Some(existing_layer) = &entry.layer {
+            // We can't OR layer names without duplicating all of the nested rules, so error for now.
+            if layer != existing_layer || (layer.is_none() && existing_layer.is_none()) {
+              return Err(Error {
+                kind: BundleErrorKind::UnsupportedLayerCombination,
+                loc: Some(ErrorLocation::new(rule.loc, find_filename(rule.loc.source_index))),
+              });
+            }
+          } else {
+            entry.layer = rule.layer;
+          }
+        }
+
+        return Ok(());
+      }
+
+      visited[source_index as usize] = true;
+      entry.layer = rule.layer.clone();
+      entry.media = rule.media.clone();
+      entry.supports = rule.supports.clone();
+      entry.loc = rule.loc;
+
+      let mut imports = Vec::new();
+      for r in &mut entry.stylesheet.as_mut().unwrap().rules.0 {
+        match r {
+          // Prepend parent layer name to @layer statements.
+          CssRule::LayerStatement(layer) => {
+            if let Some(Some(parent_layer)) = &rule.layer {
+              for name in &mut layer.names {
+                name.0.insert_many(0, parent_layer.0.iter().cloned())
+              }
+            }
+          }
+          CssRule::Import(import) => imports.push(import.clone()),
+          _ => {}
+        }
+      }
+
+      let dependencies = entry.dependencies.clone();
+      let css_modules_deps = entry.css_modules_deps.clone();
+      for (import, dep) in imports.into_iter().zip(dependencies) {
+        let Dependency::File(dep_source_index) = dep else {
+          continue;
+        };
+
+        // Combine media queries and supports conditions from parent
+        // stylesheet with @import rule using a logical and operator.
+        let mut media = rule.media.clone();
+        media.and(&import.media).map_err(|_| Error {
+          kind: BundleErrorKind::UnsupportedMediaBooleanLogic,
+          loc: Some(ErrorLocation::new(import.loc, find_filename(import.loc.source_index))),
+        })?;
+
+        let layer = if (rule.layer == Some(None) && import.layer.is_some())
+          || (import.layer == Some(None) && rule.layer.is_some())
+        {
+          // Cannot combine anonymous layers
+          return Err(Error {
+            kind: BundleErrorKind::UnsupportedLayerCombination,
+            loc: Some(ErrorLocation::new(import.loc, find_filename(import.loc.source_index))),
+          });
+        } else if let Some(Some(a)) = &rule.layer {
+          if let Some(Some(b)) = &import.layer {
+            let mut name = a.clone();
+            name.0.extend(b.0.iter().cloned());
+            Some(Some(name))
+          } else {
+            Some(Some(a.clone()))
+          }
+        } else {
+          import.layer.clone()
+        };
+
+        process(
+          stylesheets,
+          dep_source_index,
+          ImportRule {
+            layer,
+            media,
+            supports: combine_supports(rule.supports.clone(), &import.supports),
+            url: "".into(),
+            loc: import.loc,
+          },
+          visited,
+          find_filename,
+        )?;
+      }
+
+      for (dep_source_index, loc) in css_modules_deps {
+        process(
+          stylesheets,
+          dep_source_index,
+          ImportRule {
+            layer: rule.layer.clone(),
+            media: rule.media.clone(),
+            supports: rule.supports.clone(),
+            url: "".into(),
+            loc,
+          },
+          visited,
+          find_filename,
+        )?;
+      }
+
+      Ok(())
+    }
+  }
+
   fn order(&mut self) {
     process(self.stylesheets.get_mut().unwrap(), 0, &mut HashSet::new());
 
@@ -685,7 +833,7 @@ where
 
       let mut dep_index = 0;
       for i in 0..stylesheets[source_index as usize].css_modules_deps.len() {
-        let dep_source_index = stylesheets[source_index as usize].css_modules_deps[i];
+        let dep_source_index = stylesheets[source_index as usize].css_modules_deps[i].0;
         let resolved = &mut stylesheets[dep_source_index as usize];
 
         // CSS modules preserve the first instance of composed stylesheets.
@@ -730,7 +878,7 @@ where
       // Hoist css modules deps
       let mut dep_index = 0;
       for i in 0..stylesheet.css_modules_deps.len() {
-        let dep_source_index = stylesheets[source_index as usize].css_modules_deps[i];
+        let dep_source_index = stylesheets[source_index as usize].css_modules_deps[i].0;
         let resolved = &stylesheets[dep_source_index as usize];
 
         // Include the dependency if this is the first instance as computed earlier.
@@ -2264,6 +2412,117 @@ mod tests {
 
       .a {
         color: red;
+      }
+    "#}
+    );
+  }
+
+  /// Reads files from an in-memory map, but blocks reading `/z.css` until `/p.css`
+  /// has been read, so that `/p.css` is reached through `/w.css` first.
+  struct RacingProvider {
+    map: HashMap<PathBuf, String>,
+    p_read: (std::sync::Mutex<bool>, std::sync::Condvar),
+  }
+
+  impl SourceProvider for RacingProvider {
+    type Error = std::io::Error;
+
+    fn read<'a>(&'a self, file: &Path) -> Result<&'a str, Self::Error> {
+      let (lock, cvar) = &self.p_read;
+      if file == Path::new("/p.css") {
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+      } else if file == Path::new("/z.css") {
+        let guard = lock.lock().unwrap();
+        let _ = cvar
+          .wait_timeout_while(guard, std::time::Duration::from_secs(5), |p_read| !*p_read)
+          .unwrap();
+      }
+      Ok(self.map.get(file).unwrap())
+    }
+
+    fn resolve(&self, specifier: &str, originating_file: &Path) -> Result<ResolveResult, Self::Error> {
+      Ok(originating_file.with_file_name(specifier).into())
+    }
+  }
+
+  #[test]
+  fn test_deterministic_order() {
+    // The bundler loads imports in parallel. The output, including source indexes and
+    // the location of the @media rule wrapping p.css, must follow import order
+    // regardless of which import is loaded first.
+    let files = fs! {
+      "/a.css": r#"
+        @import "z.css";
+        @import "w.css";
+        .a { color: black }
+      "#,
+      "/z.css": r#"
+        /*! z */
+        @import "p.css" print;
+        .z { color: red }
+      "#,
+      "/w.css": r#"
+        /*! w */
+        @import "p.css" print;
+        .w { color: blue }
+      "#,
+      "/p.css": r#"
+        /*! p */
+        .p { color: green }
+      "#
+    };
+
+    fn bundle_with_map<P: SourceProvider>(fs: &P) -> (String, String) {
+      let mut sm = parcel_sourcemap::SourceMap::new("/");
+      let stylesheet = {
+        let mut bundler = Bundler::new(fs, Some(&mut sm), ParserOptions::default());
+        bundler.bundle(Path::new("/a.css")).unwrap()
+      };
+      let code = stylesheet
+        .to_css(PrinterOptions {
+          source_map: Some(&mut sm),
+          ..PrinterOptions::default()
+        })
+        .unwrap()
+        .code;
+      (code, sm.to_json(None).unwrap())
+    }
+
+    let sequential = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let expected = sequential.install(|| bundle_with_map(&TestProvider { map: files.clone() }));
+
+    let parallel = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    let res = parallel.install(|| {
+      bundle_with_map(&RacingProvider {
+        map: files.clone(),
+        p_read: Default::default(),
+      })
+    });
+
+    assert_eq!(res, expected);
+    assert_eq!(
+      res.0,
+      indoc! { r#"
+      /*! z */
+      /*! p */
+      /*! w */
+      .z {
+        color: red;
+      }
+
+      @media print {
+        .p {
+          color: green;
+        }
+      }
+
+      .w {
+        color: #00f;
+      }
+
+      .a {
+        color: #000;
       }
     "#}
     );
